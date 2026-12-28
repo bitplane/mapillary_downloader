@@ -1,7 +1,9 @@
 """Main downloader logic."""
 
+import errno
 import json
 import logging
+import re
 import shutil
 import threading
 import time
@@ -20,6 +22,14 @@ from mapillary_downloader.metadata_reader import MetadataReader
 from mapillary_downloader.logging_config import add_file_handler
 
 logger = logging.getLogger("mapillary_downloader")
+
+
+class InsufficientSpaceError(RuntimeError):
+    """The staging filesystem cannot accommodate more downloads."""
+
+
+def _disk_full(error):
+    return isinstance(error, OSError) and error.errno == errno.ENOSPC
 
 
 def clean_log_only_dirs():
@@ -169,6 +179,30 @@ class MapillaryDownloader:
             return True
         usage = shutil.disk_usage(self.staging_dir)
         return usage.free >= self.limits.min_free_space_bytes
+
+    def _reset_expired_metadata(self, quality_field):
+        """Restart pagination if a pending image has an expired CDN signature."""
+        if not self.metadata_file.exists():
+            return
+
+        now = time.time()
+        # Scan cheaply even for multi-GB caches. Only decode potentially stale rows.
+        expiry = re.compile(rb"[?&]oe=([0-9a-fA-F]{1,16})(?=[&\"#])")
+        with self.metadata_file.open("rb") as metadata:
+            for line in metadata:
+                match = expiry.search(line)
+                if not match or int(match[1], 16) > now:
+                    continue
+                try:
+                    image = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if image.get("id") in self.downloaded or not image.get(quality_field):
+                    continue
+                logger.info("Cached image URL expired, restarting metadata fetch for %s", self.username)
+                self.cursor_file.unlink(missing_ok=True)
+                self.metadata_file.replace(self.staging_dir / "metadata.jsonl.expired")
+                return
 
     def _clean_completed_cache(self):
         """Drop per-image state after durable completion; retain the manifest."""
@@ -364,7 +398,12 @@ class MapillaryDownloader:
                 self._close_file_handler()
                 return
 
+        if not self._free_space_ok():
+            self._close_file_handler()
+            raise InsufficientSpaceError("Minimum free space reached before fetching metadata")
+
         quality_field = f"thumb_{self.quality}_url"
+        self._reset_expired_metadata(quality_field)
 
         logger.info(f"Downloading {self.username} @ {self.quality} (max {self.max_workers} workers)")
 
@@ -439,6 +478,7 @@ class MapillaryDownloader:
                             if not api_fetch_stopped_early[0]:
                                 # Mark as complete and remove cursor
                                 MetadataReader.mark_complete(self.metadata_file)
+                                (self.staging_dir / "metadata.jsonl.expired").unlink(missing_ok=True)
                                 if self.cursor_file.exists():
                                     self.cursor_file.unlink()
                                 logger.info(f"API fetch complete: {new_images_count[0]:,} images")
@@ -505,11 +545,11 @@ class MapillaryDownloader:
                         if self.limits.max_images is not None and downloaded_count >= self.limits.max_images:
                             batch_limit_reached = True
                             stop_after_sequence = sequence_id
-                        if not self._free_space_ok():
-                            free_space_exhausted = True
                     else:
                         failed_count += 1
                         logger.warning(f"Failed to download {image_id}: {error_msg}")
+                    if _disk_full(error_msg) or not self._free_space_ok():
+                        free_space_exhausted = True
 
             def should_stop_submitting(image):
                 nonlocal last_submitted_sequence
@@ -607,6 +647,8 @@ class MapillaryDownloader:
                 else:
                     failed_count += 1
                     logger.warning(f"Failed to download {image_id}: {error_msg}")
+                    if _disk_full(error_msg):
+                        free_space_exhausted = True
 
         finally:
             # Shutdown worker pool
@@ -623,13 +665,13 @@ class MapillaryDownloader:
             logger.info("Batch output size: %s", format_size(self.baseline_bytes + total_output_bytes))
         logger.info(f"Total time: {format_time(elapsed)}")
 
-        if free_space_exhausted:
+        if free_space_exhausted or not self._free_space_ok():
             logger.error(
                 "Minimum free space reached, leaving staging payload for retry: %s",
                 self.output_dir,
             )
             self._close_file_handler()
-            raise RuntimeError("Minimum free space reached")
+            raise InsufficientSpaceError("Minimum free space reached")
 
         # If API fetch failed, leave staging dir for retry. A clean run with no
         # downloadable image URLs is still finalized so IA can mark it archived.

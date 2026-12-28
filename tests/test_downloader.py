@@ -684,3 +684,108 @@ def test_completed_download_cleans_cache_only_after_manifest_saved(tmp_path, com
             shutil.rmtree(downloader.final_dir)
             downloader.download_user_data()
             assert mock_client.get_user_images.call_count == 1
+
+
+def test_low_space_stops_queue_before_metadata_fetch(tmp_path, monkeypatch):
+    from mapillary_downloader.__main__ import main
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "download",
+            "first",
+            "second",
+            "--no-webp",
+            "--no-check-ia",
+            "--token",
+            "test",
+            "--output",
+            str(tmp_path / "out"),
+            "--min-free-space",
+            "999TB",
+        ],
+    )
+    with (
+        patch("mapillary_downloader.__main__.setup_logging"),
+        patch("mapillary_downloader.__main__.MapillaryClient") as client,
+        patch("mapillary_downloader.downloader.AdaptiveWorkerPool") as pool,
+        pytest.raises(SystemExit) as stopped,
+    ):
+        main()
+    assert stopped.value.code == 1
+    client.return_value.get_user_images.assert_not_called()
+    pool.assert_not_called()
+    assert not list(tmp_path.rglob("mapillary-second-*"))
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_resume_restarts_expired_metadata_and_skips_downloaded(tmp_path, complete):
+    client = Mock()
+    fresh = [{"id": key, "thumb_original_url": f"https://cdn/{key}?oe=FFFFFFFF"} for key in ("done", "pending")]
+    client.get_user_images.return_value = iter(fresh)
+    with (
+        patch("mapillary_downloader.downloader.get_cache_dir", return_value=tmp_path / "cache"),
+        patch("mapillary_downloader.downloader.AdaptiveWorkerPool", FakeWorkerPool),
+        patch("mapillary_downloader.downloader.finalize_collection", side_effect=fake_finalize_collection),
+    ):
+        downloader = MapillaryDownloader(
+            client,
+            tmp_path / "out",
+            username="testuser",
+            quality="original",
+            check_ia=False,
+            limits=DownloadLimits(max_size_bytes=None, min_free_space_bytes=None),
+        )
+        downloader.downloaded.add("done")
+        downloader.metadata_file.write_text(
+            '{"id":"pending","thumb_original_url":"https://cdn/pending?x=1&oe=00000001"}\n'
+            + ('{"__complete__":true}\n' if complete else "")
+        )
+        if not complete:
+            downloader.cursor_file.write_text("old-cursor")
+        downloader.download_user_data()
+
+    assert client.get_user_images.call_args.kwargs["start_url"] is None
+    assert [item[0] for item in FakeWorkerPool.instances[-1].submitted] == fresh[1:]
+    assert downloader.downloaded == {"done", "pending"}
+    assert not (downloader.final_dir / "metadata.jsonl.expired").exists()
+
+
+def test_disk_full_during_download_keeps_progress_and_stops_submission(tmp_path):
+    import errno
+
+    from mapillary_downloader.downloader import InsufficientSpaceError
+
+    class FullDiskPool(FakeWorkerPool):
+        def submit(self, work_item):
+            super().submit(work_item)
+            if work_item and work_item[0]["id"] == "second":
+                self.results[-1] = ("second", 0, 0, None, False, OSError(errno.ENOSPC, "disk full"))
+
+    with (
+        patch("mapillary_downloader.downloader.get_cache_dir", return_value=tmp_path / "cache"),
+        patch("mapillary_downloader.downloader.AdaptiveWorkerPool", FullDiskPool),
+        patch("mapillary_downloader.downloader.finalize_collection") as finalize,
+    ):
+        downloader = MapillaryDownloader(
+            Mock(),
+            tmp_path / "out",
+            username="testuser",
+            quality="original",
+            check_ia=False,
+            limits=DownloadLimits(max_size_bytes=None, min_free_space_bytes=None),
+        )
+        downloader.metadata_file.write_text(
+            "".join(
+                json.dumps({"id": key, "thumb_original_url": "https://cdn/img"}) + "\n"
+                for key in ("first", "second", "third")
+            )
+            + '{"__complete__":true}\n'
+        )
+        with pytest.raises(InsufficientSpaceError):
+            downloader.download_user_data()
+
+    assert [item[0]["id"] for item in FullDiskPool.instances[-1].submitted] == ["first", "second"]
+    assert json.loads(downloader.progress_file.read_text()) == {"original": ["first"]}
+    finalize.assert_not_called()

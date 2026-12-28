@@ -1,5 +1,6 @@
 """Worker process for parallel image download and conversion."""
 
+import errno
 import os
 import shutil
 import signal
@@ -114,6 +115,8 @@ def download_and_convert_image(image_data, output_dir, quality, convert_webp, se
                     f.write(chunk)
                     bytes_downloaded += len(chunk)
         except Exception as e:
+            if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                raise
             return (image_id, 0, 0, sequence_id, False, f"Download failed: {e}")
 
         # Write EXIF metadata
@@ -138,7 +141,8 @@ def download_and_convert_image(image_data, output_dir, quality, convert_webp, se
         return (image_id, bytes_downloaded, output_bytes, sequence_id, True, None)
 
     except Exception as e:
-        return (image_id, 0, 0, image_data.get("sequence"), False, str(e))
+        error = e if isinstance(e, OSError) and e.errno == errno.ENOSPC else str(e)
+        return (image_id, 0, 0, image_data.get("sequence"), False, error)
     finally:
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)

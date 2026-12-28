@@ -118,7 +118,11 @@ Chunks are resume-safe output batches, not chronological partitions.
 
 Use `--max-size none` to restore the old unbounded single-collection behavior.
 `--min-free-space` is an emergency guard: if free space falls below the limit,
-the downloader stops without finalizing the current payload.
+the downloader stops the entire user queue with a nonzero exit status and leaves
+the current payload in staging. It also checks space before fetching metadata.
+After freeing space, rerun the same command. If any pending image URL has
+expired, the downloader fetches metadata again from the first page and skips
+images already recorded in progress.
 
 ## 🏛️ Internet Archive upload
 

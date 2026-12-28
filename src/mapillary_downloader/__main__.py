@@ -1,12 +1,13 @@
 """CLI entry point."""
 
 import argparse
+import errno
 import logging
 import os
 import sys
 from importlib.metadata import version
 from mapillary_downloader.client import MapillaryClient
-from mapillary_downloader.downloader import MapillaryDownloader, clean_log_only_dirs
+from mapillary_downloader.downloader import InsufficientSpaceError, MapillaryDownloader, clean_log_only_dirs
 from mapillary_downloader.ia_stats import show_stats
 from mapillary_downloader.limits import DownloadLimits, parse_size
 from mapillary_downloader.logging_config import setup_logging
@@ -178,6 +179,9 @@ def main():
             except Exception as e:
                 logger.error(f"Failed to process {username}: {e}")
                 failed_users.append(username)
+                if isinstance(e, InsufficientSpaceError) or (isinstance(e, OSError) and e.errno == errno.ENOSPC):
+                    logger.error("Stopping the download queue because disk space is exhausted")
+                    break
 
         if failed_users:
             logger.error(f"Failed users: {', '.join(failed_users)}")
